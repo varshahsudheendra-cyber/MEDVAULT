@@ -1,0 +1,90 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function getUserData(userId) {
+      return get(/databases/$(database)/documents/users/$(userId)).data;
+    }
+
+    function isDoctor() {
+      return isSignedIn() && getUserData(request.auth.uid).role == 'doctor';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Validation Blueprints
+    function isValidUser(data) {
+      return data.keys().hasAll(['id', 'role', 'name', 'email', 'onboarded']) &&
+             data.id is string && data.id.size() <= 128 &&
+             data.role in ['patient', 'doctor'] &&
+             data.name is string && data.name.size() <= 100 &&
+             data.email is string && data.email.size() <= 100 &&
+             data.onboarded is bool;
+    }
+
+    function isValidRecord(data) {
+      return data.keys().hasAll(['id', 'patientId', 'fileURL', 'type', 'createdAt']) &&
+             data.id is string && data.id.size() <= 128 &&
+             data.patientId is string && data.patientId.size() <= 128 &&
+             data.fileURL is string && data.fileURL.size() <= 1000 &&
+             data.type in ['prescription', 'report'] &&
+             data.createdAt is timestamp;
+    }
+
+    // Collection: Users
+    match /users/{userId} {
+      allow get: if isOwner(userId) || (isDoctor() && getUserData(userId).sharingEnabled == true);
+      allow list: if isOwner(userId); // Users shouldn't typically list other users unless searching
+      
+      allow create: if isSignedIn() && isOwner(userId) && isValidUser(incoming());
+      
+      allow update: if isOwner(userId) && isValidUser(incoming()) && (
+        // Allow updating all fields if owner, but keep ID and Role immutable
+        incoming().role == existing().role &&
+        incoming().id == existing().id &&
+        incoming().email == existing().email
+      );
+    }
+
+    // Collection: Records
+    match /records/{recordId} {
+      allow get: if isSignedIn() && (
+        isOwner(existing().patientId) || 
+        (isDoctor() && getUserData(existing().patientId).sharingEnabled == true)
+      );
+      
+      allow list: if isSignedIn() && (
+        isOwner(request.query.limit > 0 ? incoming().patientId : 'dummy') || // This is tricky for list queries
+        resource.data.patientId == request.auth.uid ||
+        (isDoctor() && getUserData(resource.data.patientId).sharingEnabled == true)
+      );
+
+      allow create: if isSignedIn() && isOwner(incoming().patientId) && isValidRecord(incoming());
+      allow update: if false; // Records are immutable in this version
+      allow delete: if isOwner(existing().patientId);
+    }
+  }
+}
